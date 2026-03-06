@@ -1,0 +1,16 @@
+[project]
+name = "vortex-to-limo"
+version = "0.1.0"
+description = "Bulk-migrate mods from Vortex (Wine) to Limo (native Linux)"
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = ["plyvel"]
+
+[project.scripts]
+vortex-to-limo = "vortex_to_limo:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.15.5",
+]
