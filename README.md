@@ -1,13 +1,8 @@
 # vortex-to-limo
 
-Bulk-migrate mods from [Vortex](https://www.nexusmods.com/about/vortex/) (running under Wine/Proton) to [Limo](https://github.com/loot/limo) (native Linux mod manager).
+Bulk-migrate mods from [Vortex](https://www.nexusmods.com/about/vortex/) (running under Wine/Proton) to [Limo](https://github.com/limo-app/limo) (native Linux mod manager).
 
-Reads Vortex's LevelDB state database and produces:
-
-- A `migration.json` manifest (human-readable, editable)
-- Symlinks from Vortex's download cache into Limo's download folder
-- A Limo-compatible staging structure (mod folders)
-- `plugins.txt` / `loadorder.txt` for the target game
+Writes directly into Limo's `lmm_mods.json` database and creates symlinks from Limo's staging directory to Vortex's existing mod folders. This preserves all FOMOD installer choices without re-running installers.
 
 ## Requirements
 
@@ -17,6 +12,17 @@ Reads Vortex's LevelDB state database and produces:
 | **[plyvel](https://pypi.org/project/plyvel/)** | Read Vortex's LevelDB `state.v2` database |
 | **libleveldb-dev** (system) | C library required to compile plyvel (`sudo apt install libleveldb-dev`) |
 | **[uv](https://docs.astral.sh/uv/)** | Project & dependency management |
+
+## Prerequisites
+
+Before running the migration:
+
+1. **Install Limo** and create your game's app in the Limo UI
+2. **Create deployers** in Limo:
+   - A **Case Matching Deployer** named `Data` pointing to the game's `Data/` folder
+   - A **Case Matching Deployer** named `Root` pointing to the game root folder
+   - (Optional) A **Loot Deployer** named `Plugins` for plugin load order
+3. The script will read the existing Limo config and append mods into it
 
 ## Installation
 
@@ -33,22 +39,27 @@ uv sync
 ## Usage
 
 ```bash
-# Auto-detect Vortex data directory and game, dry-run first:
-uv run python3 vortex_to_limo.py --auto --dry-run
-
-# Specify the Vortex AppData path explicitly:
-uv run python3 vortex_to_limo.py \
-  --vortex-data ~/.config/steamtinkerlaunch/vortex/compatdata/pfx/drive_c/users/steamuser/AppData/Roaming/Vortex \
-  --auto --dry-run
+# Auto-detect everything, dry-run first:
+uv run python main.py --auto --dry-run --game skyrimse
 
 # Actually run the migration:
-uv run python3 vortex_to_limo.py --auto
+uv run python main.py --auto --game skyrimse
 
-# Pick a specific game:
-uv run python3 vortex_to_limo.py --game skyrimse
+# Use a specific Vortex profile:
+uv run python main.py --auto --game skyrimse --profile "My Profile"
+
+# Custom deployer names (if you didn't name them "Data" and "Root"):
+uv run python main.py --auto --game skyrimse \
+  --data-deployer "My Data" --root-deployer "My Root"
+
+# Specify paths explicitly:
+uv run python main.py \
+  --vortex-data ~/.config/steamtinkerlaunch/vortex/compatdata/pfx/drive_c/users/steamuser/AppData/Roaming/Vortex \
+  --limo-staging ~/Games/Limo-Stage \
+  --game skyrimse
 
 # Dump raw Vortex state for debugging:
-uv run python3 vortex_to_limo.py --auto --dump-state --debug
+uv run python main.py --auto --dump-state --debug
 ```
 
 ### CLI flags
@@ -57,13 +68,30 @@ uv run python3 vortex_to_limo.py --auto --dump-state --debug
 |---|---|
 | `--vortex-data PATH` | Path to Vortex AppData dir (auto-detected if omitted) |
 | `--game ID` | Game ID, e.g. `skyrimse`, `fallout4` (auto-detected if omitted) |
-| `--output DIR` | Output directory (default: `./limo_migration`) |
-| `--limo-downloads DIR` | Limo downloads directory to symlink archives into |
-| `--hardlinks` | Use hard links instead of symlinks (same filesystem required) |
+| `--profile NAME` | Vortex profile name (default: profile with most enabled mods) |
+| `--limo-staging PATH` | Limo staging directory (auto-detected from `~/.config/Limo.conf`) |
+| `--data-deployer NAME` | Limo deployer name for Data-level mods (default: `Data`) |
+| `--root-deployer NAME` | Limo deployer name for root-level mods (default: `Root`) |
 | `--auto` | Auto-detect everything, run non-interactively |
-| `--dry-run` | Show what would be done without creating files |
+| `--dry-run` | Show what would be done without writing files |
 | `--dump-state` | Dump raw Vortex state to `state_dump.json` |
 | `--debug` | Verbose debug output |
+
+## How it works
+
+1. Reads Vortex's LevelDB state to extract mod metadata, profiles, and enable/disable state
+2. Reads Limo's `lmm_mods.json` to find the existing app config and deployer setup
+3. For each installed Vortex mod, creates a numbered symlink in the Limo staging directory pointing to the original Vortex mod folder
+4. Assigns mods to deployers: `type="dinput"` mods go to the Root deployer, all others go to the Data deployer
+5. Writes the updated `lmm_mods.json` with all mod entries and deployer load orders
+6. After migration, open Limo and deploy to create the actual file links
+
+### Mod type mapping
+
+| Vortex `type` | Deployer | Examples |
+|---|---|---|
+| `""` (empty/default) | Data | Most mods (textures, meshes, plugins) |
+| `"dinput"` | Root | SKSE, Engine Fixes, root-level DLLs |
 
 ## Vortex data auto-detection
 
@@ -77,8 +105,6 @@ The script searches for Vortex data in these locations:
 
 ## Development
 
-### Setup
-
 ### Running tests
 
 ```bash
@@ -88,22 +114,20 @@ uv run pytest -v
 ### Linting
 
 ```bash
-ruff check vortex_to_limo.py test_vortex_to_limo.py
+uv run ruff check .
 ```
 
 ### Dry run (against real data)
 
 ```bash
-uv run python3 vortex_to_limo.py \
-  --vortex-data ~/.config/steamtinkerlaunch/vortex/compatdata/pfx/drive_c/users/steamuser/AppData/Roaming/Vortex \
-  --auto --dry-run
+uv run python main.py --auto --dry-run --game skyrimse
 ```
 
 ### Adding features or fixing bugs
 
 1. Make changes to `vortex_to_limo.py`
 2. Add or update tests in `test_vortex_to_limo.py`
-3. Run `ruff check` — must pass with no warnings
+3. Run `uv run ruff check .` — must pass with no warnings
 4. Run `uv run pytest -v` — all tests must pass
 5. Do a `--dry-run` against real Vortex data to verify end-to-end behavior
 
@@ -123,7 +147,8 @@ uv run python3 vortex_to_limo.py \
 - **`_deep_set()`** — Sets a value in a nested dict from a list of key segments
 - **`load_vortex_state()`** — Entry point for reading state; delegates to `_read_leveldb()`
 - **`find_vortex_dirs()`** — Auto-detects Vortex AppData directories across Wine/Proton prefixes
-- **`extract_mods()` / `extract_profiles()` / `extract_downloads()` / `extract_load_order()`** — Pull structured data from the Vortex state dict
-- **`build_migration_manifest()`** — Produces the intermediate `migration.json`
-- **`generate_limo_import()`** — Writes the Limo-compatible directory structure
-- **`link_archives()` / `link_staging_folders()`** — Create symlinks (or hardlinks) from Vortex paths into Limo directories
+- **`extract_mods()` / `extract_profiles()`** — Pull structured data from the Vortex state dict
+- **`_find_limo_staging_dirs()`** — Reads `~/.config/Limo.conf` to find staging directories
+- **`_read_limo_config()`** — Reads the existing `lmm_mods.json` from a Limo staging directory
+- **`build_limo_mod_entry()`** — Builds a single Limo `installed_mods` entry from Vortex mod data
+- **`write_limo_database()`** — Main orchestrator: creates symlinks, builds mod entries, assigns to deployer load orders, writes `lmm_mods.json`

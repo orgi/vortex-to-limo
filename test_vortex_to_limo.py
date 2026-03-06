@@ -237,39 +237,374 @@ class TestExtractLoadOrder:
 
 
 # ---------------------------------------------------------------------------
-# build_migration_manifest
+# Limo functions: _find_limo_staging_dirs, _read_limo_config, etc.
 # ---------------------------------------------------------------------------
 
 
-class TestBuildMigrationManifest:
-    def test_basic_manifest(self, tmp_path):
-        mods = vtl.extract_mods(SAMPLE_STATE, "skyrimse")
-        profiles = vtl.extract_profiles(SAMPLE_STATE, "skyrimse")
-        downloads = vtl.extract_downloads(SAMPLE_STATE)
-        load_order = vtl.extract_load_order(SAMPLE_STATE, "skyrimse")
-
-        manifest = vtl.build_migration_manifest(
-            "skyrimse", mods, profiles, downloads, load_order, tmp_path
+class TestFindLimoStagingDirs:
+    def test_finds_dirs_from_conf(self, tmp_path, monkeypatch):
+        staging = tmp_path / "staging"
+        staging.mkdir()
+        conf = tmp_path / ".config" / "Limo.conf"
+        conf.parent.mkdir(parents=True)
+        conf.write_text(
+            "[General]\n"
+            "key=value\n"
+            "\n"
+            "[staging_directories]\n"
+            f"size=1\n"
+            f"1\\path={staging}\n"
         )
-        assert manifest["gameId"] == "skyrimse"
-        assert manifest["totalMods"] == 2
-        assert manifest["enabledMods"] == 1
-        # SkyUI should be enabled, USSEP disabled
-        names = {m["name"]: m["enabled"] for m in manifest["mods"]}
-        assert names["SkyUI"] is True
-        assert names["USSEP"] is False
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+        dirs = vtl._find_limo_staging_dirs()
+        assert staging in dirs
 
-    def test_archive_matching(self, tmp_path):
-        mods = vtl.extract_mods(SAMPLE_STATE, "skyrimse")
-        profiles = vtl.extract_profiles(SAMPLE_STATE, "skyrimse")
-        downloads = vtl.extract_downloads(SAMPLE_STATE)
-        load_order = vtl.extract_load_order(SAMPLE_STATE, "skyrimse")
+    def test_raises_if_no_conf(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+        with pytest.raises(FileNotFoundError, match="Limo config not found"):
+            vtl._find_limo_staging_dirs()
 
-        manifest = vtl.build_migration_manifest(
-            "skyrimse", mods, profiles, downloads, load_order, tmp_path
+
+class TestReadLimoConfig:
+    def test_reads_json(self, tmp_path):
+        config = {"name": "TestApp", "installed_mods": [], "deployers": []}
+        (tmp_path / "lmm_mods.json").write_text(json.dumps(config))
+        result = vtl._read_limo_config(tmp_path)
+        assert result["name"] == "TestApp"
+
+    def test_raises_if_missing(self, tmp_path):
+        with pytest.raises(FileNotFoundError, match="No lmm_mods.json"):
+            vtl._read_limo_config(tmp_path)
+
+
+class TestFindDeployerIndex:
+    def test_finds_by_name(self):
+        config = {"deployers": [{"name": "A"}, {"name": "B"}, {"name": "C"}]}
+        assert vtl._find_deployer_index(config, "B") == 1
+
+    def test_raises_if_missing(self):
+        config = {"deployers": [{"name": "A"}]}
+        with pytest.raises(KeyError, match="not found"):
+            vtl._find_deployer_index(config, "Z")
+
+
+class TestNextModId:
+    def test_empty(self):
+        assert vtl._next_mod_id({"installed_mods": []}) == 0
+
+    def test_existing(self):
+        config = {"installed_mods": [{"id": 0}, {"id": 5}, {"id": 3}]}
+        assert vtl._next_mod_id(config) == 6
+
+
+class TestIsModEnabled:
+    def test_enabled(self):
+        assert vtl._is_mod_enabled("m1", {"m1": {"enabled": True}}) is True
+
+    def test_disabled(self):
+        assert vtl._is_mod_enabled("m1", {"m1": {"enabled": False}}) is False
+
+    def test_missing(self):
+        assert vtl._is_mod_enabled("m1", {}) is False
+
+
+class TestBuildLimoModEntry:
+    def test_basic_entry(self, tmp_path):
+        mod_dir = tmp_path / "SkyUI"
+        mod_dir.mkdir()
+        (mod_dir / "SkyUI_SE.esp").write_bytes(b"x" * 100)
+        vortex_mod = {
+            "attributes": {
+                "name": "SkyUI",
+                "version": "5.2",
+                "modId": 3863,
+                "fileId": 1000,
+                "source": "nexus",
+                "downloadGame": "skyrimspecialedition",
+                "homepage": "https://www.nexusmods.com/skyrimspecialedition/mods/3863/",
+            },
+            "state": "installed",
+        }
+        entry = vtl.build_limo_mod_entry(42, vortex_mod, mod_dir)
+        assert entry["id"] == 42
+        assert entry["name"] == "SkyUI"
+        assert entry["version"] == "5.2"
+        assert entry["remote_mod_id"] == 3863
+        assert entry["remote_file_id"] == 1000
+        assert entry["remote_type"] == 1
+        assert entry["remote_source"] == "https://www.nexusmods.com/skyrimspecialedition/mods/3863"
+        assert entry["size_on_disk"] == 100
+        assert entry["installer"] == "Simple Installer"
+
+    def test_nexus_url_uses_homepage(self, tmp_path):
+        """homepage attribute is preferred for Nexus URLs."""
+        mod_dir = tmp_path / "mod"
+        mod_dir.mkdir()
+        vortex_mod = {
+            "attributes": {
+                "name": "TestMod",
+                "modId": 1234,
+                "source": "nexus",
+                "downloadGame": "skyrimse",
+                "homepage": "https://www.nexusmods.com/skyrimspecialedition/mods/1234/",
+            },
+        }
+        entry = vtl.build_limo_mod_entry(0, vortex_mod, mod_dir)
+        assert entry["remote_source"] == "https://www.nexusmods.com/skyrimspecialedition/mods/1234"
+
+    def test_nexus_url_slug_fallback(self, tmp_path):
+        """When homepage is missing, downloadGame is mapped to proper Nexus slug."""
+        mod_dir = tmp_path / "mod"
+        mod_dir.mkdir()
+        vortex_mod = {
+            "attributes": {
+                "name": "TestMod",
+                "modId": 5678,
+                "source": "nexus",
+                "downloadGame": "skyrimse",
+            },
+        }
+        entry = vtl.build_limo_mod_entry(0, vortex_mod, mod_dir)
+        assert entry["remote_source"] == "https://www.nexusmods.com/skyrimspecialedition/mods/5678"
+
+    def test_website_url(self, tmp_path):
+        """Non-Nexus mods use the url attribute."""
+        mod_dir = tmp_path / "mod"
+        mod_dir.mkdir()
+        vortex_mod = {
+            "attributes": {
+                "name": "ExternalMod",
+                "source": "website",
+                "url": "https://www.loverslab.com/files/file/1234-some-mod/",
+            },
+        }
+        entry = vtl.build_limo_mod_entry(0, vortex_mod, mod_dir)
+        assert entry["remote_source"] == "https://www.loverslab.com/files/file/1234-some-mod/"
+        assert entry["remote_type"] == 0
+
+    def test_fomod_installer(self, tmp_path):
+        mod_dir = tmp_path / "mod"
+        mod_dir.mkdir()
+        vortex_mod = {
+            "attributes": {
+                "name": "FomodMod",
+                "installerChoices": {"type": "fomod"},
+            },
+        }
+        entry = vtl.build_limo_mod_entry(0, vortex_mod, mod_dir)
+        assert entry["installer"] == "Fomod Installer"
+
+
+class TestTopologicalSortMods:
+    def test_no_rules_alphabetical(self):
+        mods = {
+            "b-mod": {"attributes": {"name": "Beta"}, "rules": []},
+            "a-mod": {"attributes": {"name": "Alpha"}, "rules": []},
+            "c-mod": {"attributes": {"name": "Charlie"}, "rules": []},
+        }
+        result = vtl._topological_sort_mods(list(mods.keys()), mods)
+        names = [mods[m]["attributes"]["name"] for m in result]
+        assert names == ["Alpha", "Beta", "Charlie"]
+
+    def test_before_rule(self):
+        """'before' means this mod loads before the reference (earlier in list)."""
+        mods = {
+            "a": {
+                "attributes": {"name": "Alpha"},
+                "rules": [{"type": "before", "reference": {"id": "b"}}],
+            },
+            "b": {"attributes": {"name": "Beta"}, "rules": []},
+        }
+        result = vtl._topological_sort_mods(["a", "b"], mods)
+        assert result.index("a") < result.index("b")
+
+    def test_after_rule(self):
+        """'after' means this mod loads after the reference (later in list)."""
+        mods = {
+            "a": {
+                "attributes": {"name": "Alpha"},
+                "rules": [{"type": "after", "reference": {"id": "b"}}],
+            },
+            "b": {"attributes": {"name": "Beta"}, "rules": []},
+        }
+        result = vtl._topological_sort_mods(["a", "b"], mods)
+        assert result.index("a") > result.index("b")
+
+    def test_chain(self):
+        """A before B, B before C → A, B, C."""
+        mods = {
+            "c": {"attributes": {"name": "C"}, "rules": []},
+            "a": {
+                "attributes": {"name": "A"},
+                "rules": [{"type": "before", "reference": {"id": "b"}}],
+            },
+            "b": {
+                "attributes": {"name": "B"},
+                "rules": [{"type": "before", "reference": {"id": "c"}}],
+            },
+        }
+        result = vtl._topological_sort_mods(["c", "a", "b"], mods)
+        assert result.index("a") < result.index("b") < result.index("c")
+
+    def test_ignores_unknown_references(self):
+        """Rules referencing mods not in the list are silently ignored."""
+        mods = {
+            "a": {
+                "attributes": {"name": "Alpha"},
+                "rules": [{"type": "after", "reference": {"id": "not-in-list"}}],
+            },
+        }
+        result = vtl._topological_sort_mods(["a"], mods)
+        assert result == ["a"]
+
+    def test_cycle_is_handled(self):
+        """Circular rules don't crash — remaining mods are appended."""
+        mods = {
+            "a": {
+                "attributes": {"name": "A"},
+                "rules": [{"type": "after", "reference": {"id": "b"}}],
+            },
+            "b": {
+                "attributes": {"name": "B"},
+                "rules": [{"type": "after", "reference": {"id": "a"}}],
+            },
+        }
+        result = vtl._topological_sort_mods(["a", "b"], mods)
+        # Both mods should appear, order doesn't matter as long as no crash
+        assert set(result) == {"a", "b"}
+
+
+class TestWriteLimoDatabase:
+    def _make_limo_config(self):
+        return {
+            "name": "Test Game",
+            "profiles": [{"name": "Default"}],
+            "installed_mods": [],
+            "deployers": [
+                {
+                    "name": "Data",
+                    "type": "Case Matching Deployer",
+                    "dest_path": "/tmp/data",
+                    "profiles": [{"name": "Default", "loadorder": []}],
+                },
+                {
+                    "name": "Root",
+                    "type": "Case Matching Deployer",
+                    "dest_path": "/tmp/root",
+                    "profiles": [{"name": "Default", "loadorder": []}],
+                },
+            ],
+        }
+
+    def test_dry_run(self, tmp_path):
+        config = self._make_limo_config()
+        vortex_staging = tmp_path / "vortex"
+        vortex_staging.mkdir()
+        mod_dir = vortex_staging / "SkyUI-5.2"
+        mod_dir.mkdir()
+        (mod_dir / "SkyUI_SE.esp").write_bytes(b"esp")
+
+        mods = {
+            "mod-001": {
+                "attributes": {"name": "SkyUI", "version": "5.2"},
+                "installationPath": "SkyUI-5.2",
+                "state": "installed",
+                "type": "",
+            },
+        }
+        mod_state = {"mod-001": {"enabled": True}}
+
+        total, data_n, root_n = vtl.write_limo_database(
+            config, tmp_path, mods, vortex_staging, mod_state,
+            data_deployer_idx=0, root_deployer_idx=1, dry_run=True,
         )
-        skyui = next(m for m in manifest["mods"] if m["name"] == "SkyUI")
-        assert skyui["archivePath"] == "SkyUI-5.2.7z"
+        assert total == 1
+        assert data_n == 1
+        assert root_n == 0
+        # No files written
+        assert not (tmp_path / "lmm_mods.json").exists()
+
+    def test_writes_mods_and_symlinks(self, tmp_path):
+        limo_staging = tmp_path / "limo"
+        limo_staging.mkdir()
+        config = self._make_limo_config()
+        # Write initial config so _read_limo_config would work
+        (limo_staging / "lmm_mods.json").write_text(json.dumps(config))
+
+        vortex_staging = tmp_path / "vortex"
+        vortex_staging.mkdir()
+        # Data mod
+        data_dir = vortex_staging / "SkyUI-5.2"
+        data_dir.mkdir()
+        (data_dir / "SkyUI_SE.esp").write_bytes(b"esp")
+        # Root mod (dinput type)
+        root_dir = vortex_staging / "SKSE64"
+        root_dir.mkdir()
+        (root_dir / "skse64_loader.exe").write_bytes(b"exe")
+
+        mods = {
+            "mod-001": {
+                "attributes": {"name": "SkyUI", "version": "5.2"},
+                "installationPath": "SkyUI-5.2",
+                "state": "installed",
+                "type": "",
+            },
+            "mod-002": {
+                "attributes": {"name": "SKSE64", "version": "2.2"},
+                "installationPath": "SKSE64",
+                "state": "installed",
+                "type": "dinput",
+            },
+        }
+        mod_state = {"mod-001": {"enabled": True}, "mod-002": {"enabled": True}}
+
+        total, data_n, root_n = vtl.write_limo_database(
+            config, limo_staging, mods, vortex_staging, mod_state,
+            data_deployer_idx=0, root_deployer_idx=1, dry_run=False,
+        )
+        assert total == 2
+        assert data_n == 1
+        assert root_n == 1
+
+        # Check symlinks created
+        assert (limo_staging / "0").is_symlink()
+        assert (limo_staging / "1").is_symlink()
+
+        # Check lmm_mods.json was updated
+        result = json.loads((limo_staging / "lmm_mods.json").read_text())
+        assert len(result["installed_mods"]) == 2
+
+        # Check deployer loadorders
+        data_lo = result["deployers"][0]["profiles"][0]["loadorder"]
+        root_lo = result["deployers"][1]["profiles"][0]["loadorder"]
+        assert any(e["id"] == 0 or e["id"] == 1 for e in data_lo)
+        assert any(e["id"] == 0 or e["id"] == 1 for e in root_lo)
+
+    def test_skips_uninstalled_mods(self, tmp_path):
+        limo_staging = tmp_path / "limo"
+        limo_staging.mkdir()
+        config = self._make_limo_config()
+        (limo_staging / "lmm_mods.json").write_text(json.dumps(config))
+
+        vortex_staging = tmp_path / "vortex"
+        vortex_staging.mkdir()
+        mod_dir = vortex_staging / "SomeDir"
+        mod_dir.mkdir()
+
+        mods = {
+            "mod-001": {
+                "attributes": {"name": "Uninstalled"},
+                "installationPath": "SomeDir",
+                "state": "downloading",
+                "type": "",
+            },
+        }
+
+        total, _, _ = vtl.write_limo_database(
+            config, limo_staging, mods, vortex_staging, {},
+            data_deployer_idx=0, root_deployer_idx=1, dry_run=False,
+        )
+        assert total == 0
 
 
 # ---------------------------------------------------------------------------
