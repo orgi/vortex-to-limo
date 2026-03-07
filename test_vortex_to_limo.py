@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -298,6 +299,57 @@ class TestWinePathToLinux:
         assert vtl._wine_path_to_linux("/already/linux") == "/already/linux"
 
 
+class TestResolveCaseInsensitive:
+    def test_exact_match(self, tmp_path):
+        """Path components already have the correct case."""
+        d = tmp_path / "CalienteTools" / "Bodyslide"
+        d.mkdir(parents=True)
+        exe = d / "BodySlide.exe"
+        exe.touch()
+        result = vtl._resolve_case_insensitive(str(exe))
+        assert result == str(exe)
+
+    def test_directory_case_mismatch(self, tmp_path):
+        """Directory name differs in case (common Wine issue)."""
+        d = tmp_path / "CalienteTools" / "Bodyslide"
+        d.mkdir(parents=True)
+        exe = d / "BodySlide x64.exe"
+        exe.touch()
+        # Ask for 'BodySlide' (capital S) — should resolve to 'Bodyslide'
+        wrong_case = str(tmp_path / "CalienteTools" / "BodySlide" / "BodySlide x64.exe")
+        result = vtl._resolve_case_insensitive(wrong_case)
+        assert result == str(exe)
+
+    def test_multiple_case_mismatches(self, tmp_path):
+        """Several components need case correction."""
+        d = tmp_path / "data" / "calientetools" / "bodyslide"
+        d.mkdir(parents=True)
+        exe = d / "bodyslide.exe"
+        exe.touch()
+        wrong = str(tmp_path / "Data" / "CalienteTools" / "BodySlide" / "BodySlide.exe")
+        result = vtl._resolve_case_insensitive(wrong)
+        assert result == str(exe)
+
+    def test_no_match_raises(self, tmp_path):
+        """Completely missing component raises FileNotFoundError."""
+        d = tmp_path / "subdir"
+        d.mkdir()
+        with pytest.raises(FileNotFoundError, match="no match for"):
+            vtl._resolve_case_insensitive(str(tmp_path / "nosuch" / "file.exe"))
+
+    def test_ambiguous_match_raises(self, tmp_path):
+        """Two directories matching the same pattern (different cases) raises."""
+        (tmp_path / "Foo").mkdir()
+        (tmp_path / "foo").mkdir()
+        target = str(tmp_path / "FOO" / "bar.exe")
+        with pytest.raises(FileNotFoundError, match="Ambiguous"):
+            vtl._resolve_case_insensitive(target)
+
+    def test_empty_path_raises(self):
+        with pytest.raises(FileNotFoundError, match="Empty path"):
+            vtl._resolve_case_insensitive("")
+
+
 class TestExtractSteamAppId:
     def test_found(self):
         assert vtl._extract_steam_app_id(SAMPLE_STATE_WITH_TOOLS, "skyrimse") == 489830
@@ -307,7 +359,8 @@ class TestExtractSteamAppId:
 
 
 class TestBuildLimoTools:
-    def test_converts_tools(self):
+    @patch("vortex_to_limo._resolve_case_insensitive", side_effect=lambda p: p)
+    def test_converts_tools(self, _mock_resolve):
         vortex_tools = SAMPLE_STATE_WITH_TOOLS["settings"]["gameMode"]["discovered"]["skyrimse"]["tools"]
         limo_tools = vtl.build_limo_tools(vortex_tools, 489830)
         assert len(limo_tools) == 2
@@ -318,14 +371,117 @@ class TestBuildLimoTools:
         assert skse["runtime"] == 2  # protontricks
         assert skse["steam_app_id"] == 489830
         assert skse["arguments"] == ""
+        assert skse["environment_variables"] == []
 
         bs = by_name["BodySlide"]
         assert bs["executable_path"] == "/home/user/Games/Skyrim/Data/CalienteTools/BodySlide x64.exe"
         assert bs["arguments"] == "-arg1 -arg2"
         assert bs["working_directory"] == "/home/user/Games/Skyrim/Data/CalienteTools"
 
-    def test_empty_tools(self):
+    @patch("vortex_to_limo._resolve_case_insensitive", side_effect=lambda p: p)
+    def test_proton_version_env_var(self, _mock_resolve):
+        vortex_tools = SAMPLE_STATE_WITH_TOOLS["settings"]["gameMode"]["discovered"]["skyrimse"]["tools"]
+        limo_tools = vtl.build_limo_tools(vortex_tools, 489830, proton_version="Proton Experimental")
+        for t in limo_tools:
+            assert t["environment_variables"] == [
+                {"variable": "PROTON_VERSION", "value": "Proton Experimental"}
+            ]
+
+    @patch("vortex_to_limo._resolve_case_insensitive", side_effect=lambda p: p)
+    def test_empty_tools(self, _mock_resolve):
         assert vtl.build_limo_tools({}, 489830) == []
+
+
+class TestFindSteamDir:
+    def test_finds_steam_dir(self, tmp_path, monkeypatch):
+        steam = tmp_path / ".steam" / "debian-installation"
+        (steam / "config").mkdir(parents=True)
+        (steam / "config" / "config.vdf").touch()
+        monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
+        assert vtl._find_steam_dir() == steam
+
+    def test_returns_none_if_missing(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
+        assert vtl._find_steam_dir() is None
+
+
+class TestGetCompatToolName:
+    def test_reads_compat_tool(self, tmp_path):
+        config = tmp_path / "config"
+        config.mkdir()
+        (config / "config.vdf").write_text('''
+            "CompatToolMapping"
+            {
+                "489830"
+                {
+                    "name"      "Proton-stl"
+                    "config"    ""
+                }
+            }
+        ''')
+        assert vtl._get_compat_tool_name(tmp_path, 489830) == "Proton-stl"
+
+    def test_returns_empty_if_no_mapping(self, tmp_path):
+        config = tmp_path / "config"
+        config.mkdir()
+        (config / "config.vdf").write_text('"CompatToolMapping" {}')
+        assert vtl._get_compat_tool_name(tmp_path, 489830) == ""
+
+
+class TestFindAvailableProtonVersions:
+    def test_finds_proton_from_manifests(self, tmp_path):
+        steamapps = tmp_path / "steamapps"
+        steamapps.mkdir()
+        common = steamapps / "common"
+        # Proton Experimental (dir name differs from manifest name)
+        proton_dir = common / "Proton - Experimental"
+        proton_dir.mkdir(parents=True)
+        (proton_dir / "proton").touch()
+        (steamapps / "appmanifest_1493710.acf").write_text(
+            '"AppState" { "name" "Proton Experimental" '
+            '"installdir" "Proton - Experimental" }'
+        )
+        # Non-Proton app
+        game_dir = common / "SomeGame"
+        game_dir.mkdir()
+        (steamapps / "appmanifest_12345.acf").write_text(
+            '"AppState" { "name" "SomeGame" "installdir" "SomeGame" }'
+        )
+        versions = vtl._find_available_proton_versions(tmp_path)
+        assert versions == ["Proton Experimental"]
+
+    def test_empty_when_no_steamapps(self, tmp_path):
+        assert vtl._find_available_proton_versions(tmp_path) == []
+
+
+class TestDetectProtonForProtontricks:
+    @patch("vortex_to_limo._find_steam_dir")
+    @patch("vortex_to_limo._get_compat_tool_name")
+    @patch("vortex_to_limo._find_available_proton_versions")
+    def test_returns_empty_when_compat_tool_is_standard(
+        self, mock_avail, mock_compat, mock_steam
+    ):
+        mock_steam.return_value = Path("/steam")
+        mock_compat.return_value = "Proton Experimental"
+        mock_avail.return_value = ["Proton Experimental", "Proton Hotfix"]
+        assert vtl._detect_proton_for_protontricks(489830) == ""
+
+    @patch("vortex_to_limo._find_steam_dir")
+    @patch("vortex_to_limo._get_compat_tool_name")
+    @patch("vortex_to_limo._find_available_proton_versions")
+    def test_returns_fallback_when_compat_tool_unsupported(
+        self, mock_avail, mock_compat, mock_steam
+    ):
+        mock_steam.return_value = Path("/steam")
+        mock_compat.return_value = "Proton-stl"
+        mock_avail.return_value = ["Proton Experimental", "Proton Hotfix"]
+        result = vtl._detect_proton_for_protontricks(489830)
+        assert result == "Proton Experimental"
+
+    @patch("vortex_to_limo._find_steam_dir")
+    def test_returns_empty_when_no_steam(self, mock_steam):
+        mock_steam.return_value = None
+        assert vtl._detect_proton_for_protontricks(489830) == ""
 
 
 # ---------------------------------------------------------------------------
@@ -683,9 +839,21 @@ class TestBuildVersionGroups:
             {"id": 1, "name": "M", "remote_mod_id": 100, "install_time": 200},
             {"id": 2, "name": "M", "remote_mod_id": 100, "install_time": 100},
         ]
+        enabled = {0: False, 1: True, 2: False}
+        groups = vtl._build_version_groups(mods, enabled)
+        assert len(groups) == 1
+        assert groups[0]["active_member"] == 1  # only enabled member
+
+    def test_multi_enabled_not_grouped(self):
+        """Mods with >1 enabled member are NOT grouped — user uses them independently."""
+        mods = [
+            {"id": 0, "name": "M", "remote_mod_id": 100, "install_time": 300},
+            {"id": 1, "name": "M", "remote_mod_id": 100, "install_time": 200},
+            {"id": 2, "name": "M", "remote_mod_id": 100, "install_time": 100},
+        ]
         enabled = {0: False, 1: True, 2: True}
         groups = vtl._build_version_groups(mods, enabled)
-        assert groups[0]["active_member"] == 1  # enabled + latest install_time
+        assert groups == []  # 2 enabled → no group
 
     def test_active_member_fallback_latest(self):
         """When no mod is enabled, pick the one with latest install_time."""

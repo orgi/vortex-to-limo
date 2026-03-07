@@ -470,6 +470,55 @@ def _wine_path_to_linux(wine_path: str) -> str:
     return p
 
 
+def _resolve_case_insensitive(path: str) -> str:
+    """Resolve a Linux path using case-insensitive matching per component.
+
+    Wine/Windows paths are case-insensitive.  When converted to Linux paths,
+    directory or file names may differ in casing from what exists on the
+    filesystem.  This function walks each path component and falls back to
+    a case-insensitive match when the exact name is not found.
+
+    Raises ``FileNotFoundError`` if any component cannot be resolved.
+    """
+    parts = Path(path).parts
+    if not parts:
+        raise FileNotFoundError(f"Empty path: {path!r}")
+
+    resolved = Path(parts[0])  # Root '/'
+    for part in parts[1:]:
+        candidate = resolved / part
+        if candidate.exists():
+            resolved = candidate
+            continue
+
+        # Case-insensitive search
+        if not resolved.is_dir():
+            raise FileNotFoundError(
+                f"Cannot resolve '{path}': '{resolved}' is not a directory"
+            )
+
+        lower_part = part.lower()
+        matches = [
+            entry.name for entry in resolved.iterdir()
+            if entry.name.lower() == lower_part
+        ]
+
+        if len(matches) == 1:
+            resolved = resolved / matches[0]
+        elif len(matches) > 1:
+            raise FileNotFoundError(
+                f"Ambiguous case-insensitive match for '{part}' in "
+                f"'{resolved}': {matches}"
+            )
+        else:
+            raise FileNotFoundError(
+                f"Cannot resolve '{path}': no match for '{part}' in "
+                f"'{resolved}'"
+            )
+
+    return str(resolved)
+
+
 def _extract_steam_app_id(state: dict, game_id: str) -> int:
     """Extract the Steam app ID for a game from Vortex's discovered info."""
     discovered = (state.get("settings", {})
@@ -483,25 +532,157 @@ def _extract_steam_app_id(state: dict, game_id: str) -> int:
         return 0
 
 
+def _find_steam_dir() -> Optional[Path]:
+    """Locate the Steam installation root directory."""
+    candidates = [
+        Path.home() / ".steam" / "debian-installation",
+        Path.home() / ".steam" / "steam",
+        Path.home() / ".local" / "share" / "Steam",
+        Path.home() / ".var" / "app" / "com.valvesoftware.Steam" / "data" / "Steam",
+        Path.home() / "snap" / "steam" / "common" / ".local" / "share" / "Steam",
+    ]
+    for p in candidates:
+        if (p / "config" / "config.vdf").is_file():
+            return p
+    return None
+
+
+def _get_compat_tool_name(steam_dir: Path, steam_app_id: int) -> str:
+    """Read Steam's CompatToolMapping to find the compat tool for a game.
+
+    Returns the compat tool name (e.g. ``"Proton-stl"``, ``"proton_9"``),
+    or an empty string if no mapping is found.
+    """
+    config_vdf = steam_dir / "config" / "config.vdf"
+    try:
+        text = config_vdf.read_text(errors="replace")
+    except OSError:
+        return ""
+
+    # CompatToolMapping section has entries like:
+    #     "489830"
+    #     {
+    #         "name"   "Proton-stl"
+    pattern = re.compile(
+        rf'"{steam_app_id}"\s*\{{\s*"name"\s+"([^"]+)"',
+        re.DOTALL,
+    )
+    m = pattern.search(text)
+    return m.group(1) if m else ""
+
+
+def _find_available_proton_versions(steam_dir: Path) -> List[str]:
+    """Return names of installed Proton versions that protontricks supports.
+
+    Reads ``appmanifest_*.acf`` files in ``<steam>/steamapps/`` looking for
+    apps whose ``installdir`` directory contains a ``proton`` executable.
+    Returns the ``name`` field from those manifests — this is the identifier
+    that ``protontricks`` uses (which may differ from the directory name,
+    e.g. manifest ``"Proton Experimental"`` vs directory
+    ``"Proton - Experimental"``).
+    """
+    steamapps = steam_dir / "steamapps"
+    if not steamapps.is_dir():
+        return []
+
+    versions: List[str] = []
+    for acf in sorted(steamapps.glob("appmanifest_*.acf")):
+        try:
+            text = acf.read_text(errors="replace")
+        except OSError:
+            continue
+
+        name_m = re.search(r'"name"\s+"([^"]+)"', text)
+        installdir_m = re.search(r'"installdir"\s+"([^"]+)"', text)
+        if not name_m or not installdir_m:
+            continue
+
+        install_path = steamapps / "common" / installdir_m.group(1)
+        if (install_path / "proton").is_file():
+            versions.append(name_m.group(1))
+
+    return versions
+
+
+def _detect_proton_for_protontricks(
+    steam_app_id: int,
+) -> str:
+    """Detect a Proton version suitable for ``protontricks-launch``.
+
+    If the game's configured compatibility tool in Steam is a standard
+    Proton installation (e.g. ``"Proton Experimental"``), protontricks
+    can find it automatically and an empty string is returned.
+
+    If the compat tool is something protontricks doesn't support (e.g.
+    SteamTinkerLaunch's ``"Proton-stl"``), this function picks the first
+    available standard Proton installation so it can be passed via the
+    ``PROTON_VERSION`` environment variable.
+
+    Returns the Proton version name, or an empty string if auto-detection
+    is expected to work.
+    """
+    steam_dir = _find_steam_dir()
+    if steam_dir is None:
+        log.warning("  Could not find Steam directory; "
+                    "cannot auto-detect Proton version for protontricks")
+        return ""
+
+    compat_tool = _get_compat_tool_name(steam_dir, steam_app_id)
+    if not compat_tool:
+        log.debug("  No CompatToolMapping entry for app %d", steam_app_id)
+        return ""
+
+    available = _find_available_proton_versions(steam_dir)
+    log.debug("  Compat tool for app %d: %s", steam_app_id, compat_tool)
+    log.debug("  Available Proton versions: %s", available)
+
+    if compat_tool in available:
+        # protontricks can find this version on its own
+        return ""
+
+    if not available:
+        log.warning("  Compat tool '%s' is not supported by protontricks "
+                    "and no standard Proton installations were found",
+                    compat_tool)
+        return ""
+
+    chosen = available[0]
+    print(f"  ⚠️  Compat tool '{compat_tool}' is not supported by protontricks; "
+          f"using '{chosen}' instead")
+    return chosen
+
+
 def build_limo_tools(
     vortex_tools: Dict[str, dict],
     steam_app_id: int,
+    proton_version: str = "",
 ) -> List[dict]:
     """Convert Vortex dashboard tools to Limo tool entries.
 
     Vortex tools have Wine paths; Limo needs Linux paths and a runtime
     specification.  We use protontricks (runtime=2) with the game's Steam
     app ID so the tools run inside the correct Proton prefix.
+
+    If *proton_version* is non-empty, a ``PROTON_VERSION`` environment
+    variable is added to each tool so that ``protontricks-launch`` uses
+    the specified Proton installation instead of the game's configured
+    compatibility tool (which may not be supported by protontricks).
     """
+    env_vars: List[dict] = []
+    if proton_version:
+        env_vars = [{"variable": "PROTON_VERSION", "value": proton_version}]
+
     limo_tools: List[dict] = []
     for _tid, tdata in vortex_tools.items():
         if not isinstance(tdata, dict):
             continue
         name = tdata.get("name") or tdata.get("id", "")
 
-        # Convert Wine path to Linux
+        # Convert Wine path to Linux and resolve case
         wine_path = tdata.get("path", "")
         linux_path = _wine_path_to_linux(wine_path) if wine_path else ""
+        if linux_path:
+            linux_path = _resolve_case_insensitive(linux_path)
 
         # Build arguments from Vortex parameters list
         params = tdata.get("parameters", [])
@@ -513,6 +694,7 @@ def build_limo_tools(
         working_dir = tdata.get("workingDirectory", "")
         if working_dir:
             working_dir = _wine_path_to_linux(working_dir)
+            working_dir = _resolve_case_insensitive(working_dir)
 
         limo_tools.append({
             "name": name,
@@ -523,7 +705,7 @@ def build_limo_tools(
             "prefix_path": "",
             "steam_app_id": steam_app_id,
             "working_directory": working_dir,
-            "environment_variables": [],
+            "environment_variables": list(env_vars),
             "arguments": arguments,
             "protontricks_arguments": "",
             "command": "",
@@ -793,8 +975,10 @@ def _build_version_groups(
     are true version duplicates (re-downloads of the same file).
 
     Only groups with a valid remote_mod_id (not -1) and at least 2 members
-    are kept.  The active member is the enabled mod with the latest
-    install_time; if none is enabled, the latest is picked.
+    are kept.  Groups where more than one member is enabled are skipped
+    entirely — if the user has multiple versions actively enabled, they
+    intend to use them independently.  The active member is the enabled mod
+    with the latest install_time; if none is enabled, the latest is picked.
 
     Returns a list of group dicts:
         [{"members": [id1, id2], "active_member": id1}, ...]
@@ -811,6 +995,14 @@ def _build_version_groups(
     groups: List[dict] = []
     for _key, members in nexus_groups.items():
         if len(members) < 2:
+            continue
+
+        # Skip group if more than one member is enabled — the user is
+        # using these mods independently (e.g. base + 4K textures).
+        enabled_count = sum(
+            1 for m in members if mod_enabled_map.get(m["id"], False)
+        )
+        if enabled_count > 1:
             continue
 
         member_ids = [m["id"] for m in members]
@@ -1272,6 +1464,9 @@ def main():
 
     profile_name = active_profile.get("name", "") if active_profile else ""
 
+    # Detect Proton version for protontricks tool launching
+    proton_version = _detect_proton_for_protontricks(steam_app_id)
+
     if args.dry_run:
         print(f"\n🔍 DRY RUN — would import {installable} mods")
         total, data_n, root_n = write_limo_database(
@@ -1281,7 +1476,7 @@ def main():
             categories=categories,
             dry_run=True,
         )
-        limo_tools = build_limo_tools(vortex_tools, steam_app_id)
+        limo_tools = build_limo_tools(vortex_tools, steam_app_id, proton_version)
         print(f"\n  Would import: {total} mods ({data_n} Data, {root_n} Root)")
         if limo_tools:
             print(f"  Would add {len(limo_tools)} tool(s):")
@@ -1304,7 +1499,7 @@ def main():
     )
 
     # --- Write tools ---
-    limo_tools = build_limo_tools(vortex_tools, steam_app_id)
+    limo_tools = build_limo_tools(vortex_tools, steam_app_id, proton_version)
     if limo_tools:
         limo_config.setdefault("tools", []).extend(limo_tools)
         config_path = staging_dir / "lmm_mods.json"

@@ -12,6 +12,7 @@ Writes directly into Limo's `lmm_mods.json` database and creates symlinks from L
 | **[plyvel](https://pypi.org/project/plyvel/)** | Read Vortex's LevelDB `state.v2` database |
 | **libleveldb-dev** (system) | C library required to compile plyvel (`sudo apt install libleveldb-dev`) |
 | **[uv](https://docs.astral.sh/uv/)** | Project & dependency management |
+| **[protontricks](https://github.com/Matoking/protontricks)** (runtime) | Required to launch transferred tools (BodySlide, SKSE, etc.) from Limo's Apps menu. Install with `uv tool install protontricks`. Must be on `PATH` for the desktop session running Limo. |
 
 ## Prerequisites
 
@@ -87,7 +88,7 @@ uv run python main.py --auto --dump-state --debug
 6. Assigns mods to deployers: `type="dinput"` mods go to the Root deployer, all others go to the Data deployer
 7. Sorts mods topologically using Vortex `before`/`after` rules (Kahn's algorithm)
 8. Groups multiple versions of the same Nexus mod (same `modId` **and** `logicalFileName`) into Limo version groups, so they appear as a single entry with a version selector. Different files from the same Nexus mod page (e.g. main file + patch + optional) are kept separate.
-9. Transfers Vortex dashboard tools (e.g. BodySlide, Pandora, SKSE64) into Limo's tools list, converting Wine paths to Linux paths and using Protontricks as the runtime
+9. Transfers Vortex dashboard tools (e.g. BodySlide, Pandora, SKSE64) into Limo's tools list, converting Wine paths to Linux paths (with case-insensitive resolution) and using Protontricks as the runtime. If the game's Steam compatibility tool is not a standard Proton installation (e.g. SteamTinkerLaunch), automatically detects an available Proton version and sets `PROTON_VERSION` so protontricks can find it.
 10. Transfers Nexus mod categories as Limo manual tags — each Nexus category (e.g. "Armour", "Animation") becomes a tag with all associated mod IDs, supporting comma-separated multi-category assignments
 11. Writes the updated `lmm_mods.json` with all mod entries, deployer load orders, version groups, tools, and manual tags
 11. After migration, open Limo and deploy to create the actual file links
@@ -163,6 +164,11 @@ uv run python main.py --auto --dry-run --game skyrimse
 - **`build_limo_manual_tags()`** — Groups mods by their Nexus category and builds Limo manual-tag entries (`{"name": ..., "mod_ids": [...]}`);
   handles int, string, and comma-separated category IDs
 - **`_wine_path_to_linux()`** — Converts Wine `Z:\`-prefixed paths to native Linux paths
+- **`_resolve_case_insensitive()`** — Resolves a Linux path using case-insensitive matching per component; fixes Wine/Windows case mismatches (e.g. `BodySlide/` → `Bodyslide/`)
+- **`_find_steam_dir()`** — Locates the Steam installation root directory
+- **`_get_compat_tool_name()`** — Reads Steam's `config.vdf` CompatToolMapping to find the compatibility tool configured for a game
+- **`_find_available_proton_versions()`** — Scans Steam appmanifest files to find installed Proton versions recognized by protontricks
+- **`_detect_proton_for_protontricks()`** — Detects whether the game's compat tool needs a `PROTON_VERSION` override; returns the fallback Proton version name or empty string
 - **`_extract_steam_app_id()`** — Reads the Steam App ID from the Vortex discovered game environment
 - **`build_limo_tools()`** — Converts Vortex tool entries to Limo's tool format (using Protontricks runtime)
 - **`_topological_sort_mods()`** — Sorts mod IDs based on Vortex `before`/`after` rules using Kahn's algorithm
