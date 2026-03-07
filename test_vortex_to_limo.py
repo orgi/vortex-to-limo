@@ -237,6 +237,207 @@ class TestExtractLoadOrder:
 
 
 # ---------------------------------------------------------------------------
+# extract_tools, _wine_path_to_linux, build_limo_tools
+# ---------------------------------------------------------------------------
+
+
+SAMPLE_STATE_WITH_TOOLS = {
+    "settings": {
+        "gameMode": {
+            "discovered": {
+                "skyrimse": {
+                    "environment": {"SteamAPPId": "489830"},
+                    "tools": {
+                        "skse64": {
+                            "name": "SKSE64",
+                            "path": "Z:\\home\\user\\Games\\Skyrim\\skse64_loader.exe",
+                            "parameters": [],
+                        },
+                        "bodyslide": {
+                            "name": "BodySlide",
+                            "path": "Z:\\home\\user\\Games\\Skyrim\\Data\\CalienteTools\\BodySlide x64.exe",
+                            "parameters": ["-arg1", "-arg2"],
+                            "workingDirectory": "Z:\\home\\user\\Games\\Skyrim\\Data\\CalienteTools",
+                        },
+                    },
+                },
+            },
+        },
+    },
+}
+
+
+class TestExtractTools:
+    def test_finds_tools(self):
+        tools = vtl.extract_tools(SAMPLE_STATE_WITH_TOOLS, "skyrimse")
+        assert len(tools) == 2
+        assert "skse64" in tools
+        assert "bodyslide" in tools
+
+    def test_no_tools(self):
+        tools = vtl.extract_tools(SAMPLE_STATE, "skyrimse")
+        assert tools == {}
+
+    def test_wrong_game(self):
+        tools = vtl.extract_tools(SAMPLE_STATE_WITH_TOOLS, "fallout4")
+        assert tools == {}
+
+
+class TestWinePathToLinux:
+    def test_z_drive(self):
+        assert vtl._wine_path_to_linux(
+            "Z:\\home\\user\\Games\\Skyrim\\skse64.exe"
+        ) == "/home/user/Games/Skyrim/skse64.exe"
+
+    def test_lowercase_z(self):
+        assert vtl._wine_path_to_linux(
+            "z:\\tmp\\test.exe"
+        ) == "/tmp/test.exe"
+
+    def test_no_drive_letter(self):
+        assert vtl._wine_path_to_linux("/already/linux") == "/already/linux"
+
+
+class TestExtractSteamAppId:
+    def test_found(self):
+        assert vtl._extract_steam_app_id(SAMPLE_STATE_WITH_TOOLS, "skyrimse") == 489830
+
+    def test_missing(self):
+        assert vtl._extract_steam_app_id(SAMPLE_STATE, "skyrimse") == 0
+
+
+class TestBuildLimoTools:
+    def test_converts_tools(self):
+        vortex_tools = SAMPLE_STATE_WITH_TOOLS["settings"]["gameMode"]["discovered"]["skyrimse"]["tools"]
+        limo_tools = vtl.build_limo_tools(vortex_tools, 489830)
+        assert len(limo_tools) == 2
+
+        by_name = {t["name"]: t for t in limo_tools}
+        skse = by_name["SKSE64"]
+        assert skse["executable_path"] == "/home/user/Games/Skyrim/skse64_loader.exe"
+        assert skse["runtime"] == 2  # protontricks
+        assert skse["steam_app_id"] == 489830
+        assert skse["arguments"] == ""
+
+        bs = by_name["BodySlide"]
+        assert bs["executable_path"] == "/home/user/Games/Skyrim/Data/CalienteTools/BodySlide x64.exe"
+        assert bs["arguments"] == "-arg1 -arg2"
+        assert bs["working_directory"] == "/home/user/Games/Skyrim/Data/CalienteTools"
+
+    def test_empty_tools(self):
+        assert vtl.build_limo_tools({}, 489830) == []
+
+
+# ---------------------------------------------------------------------------
+# Tag transfer: extract_categories, build_limo_manual_tags
+# ---------------------------------------------------------------------------
+
+
+class TestExtractCategories:
+    def test_extracts_categories(self):
+        state = {
+            "persistent": {
+                "categories": {
+                    "skyrimse": {
+                        "20": {"name": "Skyrim Special Edition", "order": 1},
+                        "54": {"name": "Armour", "order": 2, "parentCategory": "20"},
+                        "51": {"name": "Animation", "order": 3, "parentCategory": "20"},
+                    }
+                }
+            }
+        }
+        cats = vtl.extract_categories(state, "skyrimse")
+        assert cats == {"20": "Skyrim Special Edition", "54": "Armour", "51": "Animation"}
+
+    def test_returns_empty_for_missing_game(self):
+        state = {"persistent": {"categories": {}}}
+        assert vtl.extract_categories(state, "skyrimse") == {}
+
+    def test_skips_non_dict_entries(self):
+        state = {"persistent": {"categories": {"skyrimse": {"54": "not a dict"}}}}
+        cats = vtl.extract_categories(state, "skyrimse")
+        assert cats == {}
+
+
+class TestBuildLimoManualTags:
+    def test_groups_mods_by_category_name(self):
+        vortex_mods = {
+            "mod-a": {"attributes": {"category": 54}},
+            "mod-b": {"attributes": {"category": 54}},
+            "mod-c": {"attributes": {"category": 51}},
+        }
+        categories = {"54": "Armour", "51": "Animation"}
+        # (limo_id, is_root, enabled, vortex_id)
+        mod_metadata = [
+            (0, False, True, "mod-a"),
+            (1, False, True, "mod-b"),
+            (2, False, False, "mod-c"),
+        ]
+        tags = vtl.build_limo_manual_tags(vortex_mods, categories, mod_metadata)
+        by_name = {t["name"]: t for t in tags}
+        assert set(by_name.keys()) == {"Armour", "Animation"}
+        assert by_name["Armour"]["mod_ids"] == [0, 1]
+        assert by_name["Animation"]["mod_ids"] == [2]
+
+    def test_string_category_ids(self):
+        """Vortex stores category as either int or str."""
+        vortex_mods = {
+            "mod-a": {"attributes": {"category": "54"}},
+        }
+        categories = {"54": "Armour"}
+        mod_metadata = [(10, False, True, "mod-a")]
+        tags = vtl.build_limo_manual_tags(vortex_mods, categories, mod_metadata)
+        assert len(tags) == 1
+        assert tags[0]["name"] == "Armour"
+        assert tags[0]["mod_ids"] == [10]
+
+    def test_unknown_category_skipped(self):
+        vortex_mods = {
+            "mod-a": {"attributes": {"category": 9999}},
+        }
+        categories = {"54": "Armour"}
+        mod_metadata = [(0, False, True, "mod-a")]
+        tags = vtl.build_limo_manual_tags(vortex_mods, categories, mod_metadata)
+        assert tags == []
+
+    def test_no_category_attribute_skipped(self):
+        vortex_mods = {
+            "mod-a": {"attributes": {}},
+        }
+        categories = {"54": "Armour"}
+        mod_metadata = [(0, False, True, "mod-a")]
+        tags = vtl.build_limo_manual_tags(vortex_mods, categories, mod_metadata)
+        assert tags == []
+
+    def test_sorted_by_tag_name(self):
+        vortex_mods = {
+            "mod-a": {"attributes": {"category": 54}},
+            "mod-b": {"attributes": {"category": 51}},
+        }
+        categories = {"54": "Zebra", "51": "Alpha"}
+        mod_metadata = [
+            (0, False, True, "mod-a"),
+            (1, False, True, "mod-b"),
+        ]
+        tags = vtl.build_limo_manual_tags(vortex_mods, categories, mod_metadata)
+        assert [t["name"] for t in tags] == ["Alpha", "Zebra"]
+
+    def test_comma_separated_categories(self):
+        """A mod can belong to multiple categories via comma-separated IDs."""
+        vortex_mods = {
+            "mod-a": {"attributes": {"category": "39,51"}},
+        }
+        categories = {"39": "Utilities", "51": "Animation"}
+        mod_metadata = [(5, False, True, "mod-a")]
+        tags = vtl.build_limo_manual_tags(vortex_mods, categories, mod_metadata)
+        by_name = {t["name"]: t for t in tags}
+        assert "Utilities" in by_name
+        assert "Animation" in by_name
+        assert 5 in by_name["Utilities"]["mod_ids"]
+        assert 5 in by_name["Animation"]["mod_ids"]
+
+
+# ---------------------------------------------------------------------------
 # Limo functions: _find_limo_staging_dirs, _read_limo_config, etc.
 # ---------------------------------------------------------------------------
 
@@ -393,6 +594,109 @@ class TestBuildLimoModEntry:
         }
         entry = vtl.build_limo_mod_entry(0, vortex_mod, mod_dir)
         assert entry["installer"] == "Fomod Installer"
+
+    def test_prefers_logical_filename_over_name(self, tmp_path):
+        """logicalFileName (clean name) should be preferred over name (ugly ID)."""
+        mod_dir = tmp_path / "mod"
+        mod_dir.mkdir()
+        vortex_mod = {
+            "attributes": {
+                "name": "Community Overlays 2-26224-1-0-1559371694",
+                "logicalFileName": "Community Overlays 2",
+                "version": "1.0",
+            },
+        }
+        entry = vtl.build_limo_mod_entry(0, vortex_mod, mod_dir)
+        assert entry["name"] == "Community Overlays 2"
+
+    def test_name_fallback_when_no_logical_filename(self, tmp_path):
+        """When logicalFileName is absent, name attribute is used."""
+        mod_dir = tmp_path / "mod"
+        mod_dir.mkdir()
+        vortex_mod = {
+            "attributes": {
+                "name": "My Manual Mod",
+                "version": "1.0",
+            },
+        }
+        entry = vtl.build_limo_mod_entry(0, vortex_mod, mod_dir)
+        assert entry["name"] == "My Manual Mod"
+
+    def test_custom_filename_fallback(self, tmp_path):
+        """customFileName is used when both logicalFileName and name are absent."""
+        mod_dir = tmp_path / "mod"
+        mod_dir.mkdir()
+        vortex_mod = {
+            "attributes": {
+                "customFileName": "SomeArchive.7z",
+            },
+        }
+        entry = vtl.build_limo_mod_entry(0, vortex_mod, mod_dir)
+        assert entry["name"] == "SomeArchive.7z"
+
+
+class TestBuildVersionGroups:
+    def test_groups_same_mod_id_and_name(self):
+        """Mods with the same remote_mod_id AND name are grouped together."""
+        mods = [
+            {"id": 0, "name": "MyMod", "remote_mod_id": 1234, "install_time": 100},
+            {"id": 1, "name": "MyMod", "remote_mod_id": 1234, "install_time": 200},
+            {"id": 2, "name": "OtherMod", "remote_mod_id": 5678, "install_time": 300},
+        ]
+        enabled = {0: False, 1: True, 2: True}
+        groups = vtl._build_version_groups(mods, enabled)
+        assert len(groups) == 1
+        assert set(groups[0]["members"]) == {0, 1}
+        assert groups[0]["active_member"] == 1  # enabled
+
+    def test_different_names_not_grouped(self):
+        """Mods with the same remote_mod_id but different names are NOT grouped."""
+        mods = [
+            {"id": 0, "name": "Main File", "remote_mod_id": 1234, "install_time": 100},
+            {"id": 1, "name": "Bugfix Patch", "remote_mod_id": 1234, "install_time": 200},
+        ]
+        groups = vtl._build_version_groups(mods, {0: True, 1: True})
+        assert groups == []
+
+    def test_no_groups_when_unique(self):
+        """No groups when each mod has a unique remote_mod_id."""
+        mods = [
+            {"id": 0, "name": "A", "remote_mod_id": 1234, "install_time": 100},
+            {"id": 1, "name": "B", "remote_mod_id": 5678, "install_time": 200},
+        ]
+        groups = vtl._build_version_groups(mods, {0: True, 1: True})
+        assert groups == []
+
+    def test_skips_invalid_mod_ids(self):
+        """Mods with remote_mod_id=-1 are never grouped."""
+        mods = [
+            {"id": 0, "name": "X", "remote_mod_id": -1, "install_time": 100},
+            {"id": 1, "name": "X", "remote_mod_id": -1, "install_time": 200},
+        ]
+        groups = vtl._build_version_groups(mods, {0: True, 1: True})
+        assert groups == []
+
+    def test_active_member_is_enabled(self):
+        """Active member is the enabled mod with latest install_time."""
+        mods = [
+            {"id": 0, "name": "M", "remote_mod_id": 100, "install_time": 300},
+            {"id": 1, "name": "M", "remote_mod_id": 100, "install_time": 200},
+            {"id": 2, "name": "M", "remote_mod_id": 100, "install_time": 100},
+        ]
+        enabled = {0: False, 1: True, 2: True}
+        groups = vtl._build_version_groups(mods, enabled)
+        assert groups[0]["active_member"] == 1  # enabled + latest install_time
+
+    def test_active_member_fallback_latest(self):
+        """When no mod is enabled, pick the one with latest install_time."""
+        mods = [
+            {"id": 0, "name": "M", "remote_mod_id": 100, "install_time": 100},
+            {"id": 1, "name": "M", "remote_mod_id": 100, "install_time": 300},
+            {"id": 2, "name": "M", "remote_mod_id": 100, "install_time": 200},
+        ]
+        enabled = {0: False, 1: False, 2: False}
+        groups = vtl._build_version_groups(mods, enabled)
+        assert groups[0]["active_member"] == 1  # latest install_time
 
 
 class TestTopologicalSortMods:
@@ -605,6 +909,196 @@ class TestWriteLimoDatabase:
             data_deployer_idx=0, root_deployer_idx=1, dry_run=False,
         )
         assert total == 0
+
+    def test_renames_profile(self, tmp_path):
+        """Limo profiles are renamed to match the Vortex profile name."""
+        limo_staging = tmp_path / "limo"
+        limo_staging.mkdir()
+        config = self._make_limo_config()
+        (limo_staging / "lmm_mods.json").write_text(json.dumps(config))
+
+        vortex_staging = tmp_path / "vortex"
+        vortex_staging.mkdir()
+        mod_dir = vortex_staging / "SkyUI"
+        mod_dir.mkdir()
+        (mod_dir / "SkyUI_SE.esp").write_bytes(b"esp")
+
+        mods = {
+            "mod-001": {
+                "attributes": {"name": "SkyUI", "version": "5.2"},
+                "installationPath": "SkyUI",
+                "state": "installed",
+                "type": "",
+            },
+        }
+
+        vtl.write_limo_database(
+            config, limo_staging, mods, vortex_staging,
+            {"mod-001": {"enabled": True}},
+            data_deployer_idx=0, root_deployer_idx=1,
+            vortex_profile_name="My Custom Profile",
+            dry_run=False,
+        )
+
+        result = json.loads((limo_staging / "lmm_mods.json").read_text())
+        assert result["profiles"][0]["name"] == "My Custom Profile"
+        assert result["deployers"][0]["profiles"][0]["name"] == "My Custom Profile"
+        assert result["deployers"][1]["profiles"][0]["name"] == "My Custom Profile"
+
+    def test_version_groups_created(self, tmp_path):
+        """Mods with the same Nexus mod ID are grouped in lmm_mods.json."""
+        limo_staging = tmp_path / "limo"
+        limo_staging.mkdir()
+        config = self._make_limo_config()
+        (limo_staging / "lmm_mods.json").write_text(json.dumps(config))
+
+        vortex_staging = tmp_path / "vortex"
+        vortex_staging.mkdir()
+        # Two versions of the same Nexus mod
+        for d in ("ModV1", "ModV2"):
+            (vortex_staging / d).mkdir()
+            (vortex_staging / d / "file.esp").write_bytes(b"data")
+
+        mods = {
+            "mod-v1": {
+                "attributes": {
+                    "logicalFileName": "My Mod",
+                    "name": "My Mod-9999-1-0-1600000000",
+                    "version": "1.0",
+                    "modId": 9999,
+                    "source": "nexus",
+                },
+                "installationPath": "ModV1",
+                "state": "installed",
+                "type": "",
+            },
+            "mod-v2": {
+                "attributes": {
+                    "logicalFileName": "My Mod",
+                    "name": "My Mod-9999-2-0-1700000000",
+                    "version": "2.0",
+                    "modId": 9999,
+                    "source": "nexus",
+                },
+                "installationPath": "ModV2",
+                "state": "installed",
+                "type": "",
+            },
+        }
+        mod_state = {"mod-v1": {"enabled": False}, "mod-v2": {"enabled": True}}
+
+        vtl.write_limo_database(
+            config, limo_staging, mods, vortex_staging, mod_state,
+            data_deployer_idx=0, root_deployer_idx=1, dry_run=False,
+        )
+
+        result = json.loads((limo_staging / "lmm_mods.json").read_text())
+
+        # Both mods should be installed
+        assert len(result["installed_mods"]) == 2
+
+        # There should be exactly one group
+        assert len(result["groups"]) == 1
+        group = result["groups"][0]
+        assert len(group["members"]) == 2
+
+        # Active member should be the enabled one (mod-v2)
+        active_id = group["active_member"]
+        active_mod = next(m for m in result["installed_mods"] if m["id"] == active_id)
+        assert active_mod["version"] == "2.0"
+
+        # Only the active member should appear in the loadorder
+        data_lo = result["deployers"][0]["profiles"][0]["loadorder"]
+        lo_ids = {e["id"] for e in data_lo}
+        assert active_id in lo_ids
+        non_active = [mid for mid in group["members"] if mid != active_id]
+        for mid in non_active:
+            assert mid not in lo_ids
+
+    def test_manual_tags_created(self, tmp_path):
+        """Vortex Nexus categories are written as Limo manual tags."""
+        limo_staging = tmp_path / "limo"
+        limo_staging.mkdir()
+        config = self._make_limo_config()
+        (limo_staging / "lmm_mods.json").write_text(json.dumps(config))
+
+        vortex_staging = tmp_path / "vortex"
+        vortex_staging.mkdir()
+        for d in ("ModA", "ModB", "ModC"):
+            (vortex_staging / d).mkdir()
+            (vortex_staging / d / "file.esp").write_bytes(b"data")
+
+        mods = {
+            "mod-a": {
+                "attributes": {"name": "Mod A", "version": "1.0", "category": 54},
+                "installationPath": "ModA",
+                "state": "installed",
+                "type": "",
+            },
+            "mod-b": {
+                "attributes": {"name": "Mod B", "version": "1.0", "category": 54},
+                "installationPath": "ModB",
+                "state": "installed",
+                "type": "",
+            },
+            "mod-c": {
+                "attributes": {"name": "Mod C", "version": "1.0", "category": 51},
+                "installationPath": "ModC",
+                "state": "installed",
+                "type": "",
+            },
+        }
+        mod_state = {
+            "mod-a": {"enabled": True},
+            "mod-b": {"enabled": True},
+            "mod-c": {"enabled": True},
+        }
+        categories = {"54": "Armour", "51": "Animation"}
+
+        vtl.write_limo_database(
+            config, limo_staging, mods, vortex_staging, mod_state,
+            data_deployer_idx=0, root_deployer_idx=1,
+            categories=categories, dry_run=False,
+        )
+
+        result = json.loads((limo_staging / "lmm_mods.json").read_text())
+        manual_tags = result.get("manual_tags", [])
+        by_name = {t["name"]: t for t in manual_tags}
+        assert "Armour" in by_name
+        assert "Animation" in by_name
+        assert len(by_name["Armour"]["mod_ids"]) == 2
+        assert len(by_name["Animation"]["mod_ids"]) == 1
+
+    def test_manual_tags_in_dry_run(self, tmp_path):
+        """Dry run still populates manual_tags in limo_config for inspection."""
+        config = self._make_limo_config()
+        vortex_staging = tmp_path / "vortex"
+        vortex_staging.mkdir()
+        mod_dir = vortex_staging / "ModA"
+        mod_dir.mkdir()
+        (mod_dir / "file.esp").write_bytes(b"data")
+
+        mods = {
+            "mod-a": {
+                "attributes": {"name": "Mod A", "version": "1.0", "category": 54},
+                "installationPath": "ModA",
+                "state": "installed",
+                "type": "",
+            },
+        }
+        categories = {"54": "Armour"}
+
+        vtl.write_limo_database(
+            config, tmp_path, mods, vortex_staging,
+            {"mod-a": {"enabled": True}},
+            data_deployer_idx=0, root_deployer_idx=1,
+            categories=categories, dry_run=True,
+        )
+
+        # Tags should be in limo_config even in dry run
+        manual_tags = config.get("manual_tags", [])
+        assert len(manual_tags) == 1
+        assert manual_tags[0]["name"] == "Armour"
 
 
 # ---------------------------------------------------------------------------

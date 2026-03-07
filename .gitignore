@@ -1,3 +1,6 @@
 .python-version
 limo_migration
+.vscode/settings.json
 __pycache__
+vortex_to_limo.py
+state_dump.json

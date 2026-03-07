@@ -34,7 +34,7 @@ import signal
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import plyvel
 
@@ -380,6 +380,159 @@ def extract_load_order(state: dict, game_id: str) -> list:
     return []
 
 
+def extract_categories(state: dict, game_id: str) -> Dict[str, str]:
+    """Extract Nexus category ID → name mapping for a game.
+
+    Stored in ``persistent.categories.<gameId>``.
+    Returns a dict mapping category ID (as string) to the category name.
+    """
+    persistent = state.get("persistent", state)
+    cats = persistent.get("categories", {}).get(game_id, {})
+    result: Dict[str, str] = {}
+    for cid, cdata in cats.items():
+        if isinstance(cdata, dict) and "name" in cdata:
+            result[str(cid)] = cdata["name"]
+    return result
+
+
+def build_limo_manual_tags(
+    vortex_mods: Dict[str, dict],
+    categories: Dict[str, str],
+    mod_metadata: list,
+) -> List[dict]:
+    """Build Limo manual-tag entries from Vortex Nexus categories.
+
+    Each Vortex mod has an ``attributes.category`` (int or str) referencing
+    a Nexus category.  We resolve the category name via *categories* and
+    group all Limo mod IDs that share the same category into a single
+    manual tag.
+
+    Args:
+        vortex_mods: Vortex mod dict (vortex_id → mod data).
+        categories: Category-id-to-name mapping (from :func:`extract_categories`).
+        mod_metadata: List of ``(limo_mod_id, is_root, enabled, vortex_id)``
+            tuples produced by :func:`write_limo_database`.
+
+    Returns:
+        A list of Limo manual-tag dicts ``{"name": str, "mod_ids": [int, ...]}``.
+    """
+    # tag_name → set of limo mod ids
+    tag_map: Dict[str, list] = {}
+    for limo_id, _is_root, _enabled, vortex_id in mod_metadata:
+        attrs = vortex_mods.get(vortex_id, {}).get("attributes", {})
+        cat = attrs.get("category")
+        if cat is None:
+            continue
+        # Category can be an int, a string number, or comma-separated IDs
+        cat_ids: List[str] = []
+        for part in str(cat).split(","):
+            part = part.strip()
+            if part:
+                try:
+                    cat_ids.append(str(int(part)))
+                except ValueError:
+                    continue
+        for cid in cat_ids:
+            cat_name = categories.get(cid)
+            if cat_name:
+                tag_map.setdefault(cat_name, []).append(limo_id)
+
+    return [
+        {"name": name, "mod_ids": ids}
+        for name, ids in sorted(tag_map.items())
+    ]
+
+
+def extract_tools(state: dict, game_id: str) -> Dict[str, dict]:
+    """Extract dashboard tools for a game from Vortex state.
+
+    These are stored in settings.gameMode.discovered.<gameId>.tools.
+    """
+    discovered = (state.get("settings", {})
+                  .get("gameMode", {})
+                  .get("discovered", {})
+                  .get(game_id, {}))
+    tools = discovered.get("tools", {})
+    if not isinstance(tools, dict):
+        tools = {}
+    print(f"  Found {len(tools)} dashboard tool(s) for game '{game_id}'")
+    return tools
+
+
+def _wine_path_to_linux(wine_path: str) -> str:
+    """Convert a Wine Z:-drive path to a native Linux path.
+
+    E.g. ``Z:\\home\\mac\\Games\\Skyrim\\foo.exe`` → ``/home/mac/Games/Skyrim/foo.exe``
+    """
+    p = wine_path.replace("\\", "/")
+    # Strip Z: or z: drive letter (Wine's mapping of /)
+    p = re.sub(r'^[Zz]:', '', p)
+    return p
+
+
+def _extract_steam_app_id(state: dict, game_id: str) -> int:
+    """Extract the Steam app ID for a game from Vortex's discovered info."""
+    discovered = (state.get("settings", {})
+                  .get("gameMode", {})
+                  .get("discovered", {})
+                  .get(game_id, {}))
+    env = discovered.get("environment", {})
+    try:
+        return int(env.get("SteamAPPId", 0))
+    except (ValueError, TypeError):
+        return 0
+
+
+def build_limo_tools(
+    vortex_tools: Dict[str, dict],
+    steam_app_id: int,
+) -> List[dict]:
+    """Convert Vortex dashboard tools to Limo tool entries.
+
+    Vortex tools have Wine paths; Limo needs Linux paths and a runtime
+    specification.  We use protontricks (runtime=2) with the game's Steam
+    app ID so the tools run inside the correct Proton prefix.
+    """
+    limo_tools: List[dict] = []
+    for _tid, tdata in vortex_tools.items():
+        if not isinstance(tdata, dict):
+            continue
+        name = tdata.get("name") or tdata.get("id", "")
+
+        # Convert Wine path to Linux
+        wine_path = tdata.get("path", "")
+        linux_path = _wine_path_to_linux(wine_path) if wine_path else ""
+
+        # Build arguments from Vortex parameters list
+        params = tdata.get("parameters", [])
+        if isinstance(params, list):
+            arguments = " ".join(str(p) for p in params if p)
+        else:
+            arguments = ""
+
+        working_dir = tdata.get("workingDirectory", "")
+        if working_dir:
+            working_dir = _wine_path_to_linux(working_dir)
+
+        limo_tools.append({
+            "name": name,
+            "icon_path": "",
+            "executable_path": linux_path,
+            "runtime": 2,  # protontricks
+            "use_flatpak_runtime": False,
+            "prefix_path": "",
+            "steam_app_id": steam_app_id,
+            "working_directory": working_dir,
+            "environment_variables": [],
+            "arguments": arguments,
+            "protontricks_arguments": "",
+            "command": "",
+        })
+        log.debug("  🔧 Tool: %s → %s", name, linux_path)
+
+    return limo_tools
+
+
 # ---------------------------------------------------------------------------
 # Build Limo database (lmm_mods.json) from Vortex state
 # ---------------------------------------------------------------------------
@@ -611,8 +764,8 @@ def build_limo_mod_entry(
 
     return {
         "id": mod_id,
-        "name": (attrs.get("name")
-                 or attrs.get("logicalFileName")
+        "name": (attrs.get("logicalFileName")
+                 or attrs.get("name")
                  or attrs.get("customFileName")
                  or vortex_mod.get("id", f"mod-{mod_id}")),
         "version": attrs.get("version") or attrs.get("modVersion") or "",
@@ -629,6 +782,57 @@ def build_limo_mod_entry(
     }
 
 
+def _build_version_groups(
+    installed_mods: List[dict],
+    mod_enabled_map: Dict[int, bool],
+) -> List[dict]:
+    """Group mods that share the same Nexus mod ID *and* name into Limo version groups.
+
+    A single Nexus mod page often has multiple distinct files (main, patch,
+    optional).  Only mods with the same ``remote_mod_id`` **and** ``name``
+    are true version duplicates (re-downloads of the same file).
+
+    Only groups with a valid remote_mod_id (not -1) and at least 2 members
+    are kept.  The active member is the enabled mod with the latest
+    install_time; if none is enabled, the latest is picked.
+
+    Returns a list of group dicts:
+        [{"members": [id1, id2], "active_member": id1}, ...]
+    """
+    # Group by (remote_mod_id, name) to avoid merging different files
+    # from the same Nexus mod page
+    nexus_groups: Dict[Tuple[int, str], List[dict]] = {}
+    for mod in installed_mods:
+        rmid = mod.get("remote_mod_id", -1)
+        if rmid and rmid != -1:
+            key = (rmid, mod.get("name", ""))
+            nexus_groups.setdefault(key, []).append(mod)
+
+    groups: List[dict] = []
+    for _key, members in nexus_groups.items():
+        if len(members) < 2:
+            continue
+
+        member_ids = [m["id"] for m in members]
+
+        # Pick active member: prefer enabled mod with latest install_time
+        active = None
+        for m in members:
+            if mod_enabled_map.get(m["id"], False):
+                if active is None or m.get("install_time", 0) > active.get("install_time", 0):
+                    active = m
+        if active is None:
+            # No enabled member — pick latest install time
+            active = max(members, key=lambda m: m.get("install_time", 0))
+
+        groups.append({
+            "members": member_ids,
+            "active_member": active["id"],
+        })
+
+    return groups
+
+
 def write_limo_database(
     limo_config: dict,
     staging_dir: Path,
@@ -637,6 +841,8 @@ def write_limo_database(
     mod_state: dict,
     data_deployer_idx: int,
     root_deployer_idx: int,
+    vortex_profile_name: str = "",
+    categories: Optional[Dict[str, str]] = None,
     dry_run: bool = False,
 ) -> Tuple[int, int, int]:
     """Write Vortex mods into a Limo lmm_mods.json + create staging symlinks.
@@ -650,6 +856,14 @@ def write_limo_database(
     n_profiles = len(limo_config.get("profiles", [{"name": "Default"}]))
     deployers = limo_config.get("deployers", [])
 
+    # Rename profiles to match the Vortex profile name
+    if vortex_profile_name:
+        for p in limo_config.get("profiles", []):
+            p["name"] = vortex_profile_name
+        for d in deployers:
+            for dp in d.get("profiles", []):
+                dp["name"] = vortex_profile_name
+
     # Initialise loadorder lists for the target deployers if empty
     for idx in (data_deployer_idx, root_deployer_idx):
         depl = deployers[idx]
@@ -658,15 +872,6 @@ def write_limo_database(
         while len(depl["profiles"]) < n_profiles:
             profile_name = limo_config["profiles"][len(depl["profiles"])]["name"]
             depl["profiles"].append({"name": profile_name, "loadorder": []})
-
-    data_loadorders = [
-        deployers[data_deployer_idx]["profiles"][p].setdefault("loadorder", [])
-        for p in range(n_profiles)
-    ]
-    root_loadorders = [
-        deployers[root_deployer_idx]["profiles"][p].setdefault("loadorder", [])
-        for p in range(n_profiles)
-    ]
 
     total = 0
     data_count = 0
@@ -685,6 +890,11 @@ def write_limo_database(
     sorted_ids = _topological_sort_mods(installable_ids, vortex_mods)
     sorted_mods = [(mid, vortex_mods[mid]) for mid in sorted_ids]
 
+    # --- First pass: build all mod entries and track metadata ---------
+    # Each tuple: (limo_mod_id, is_root, enabled, vortex_id)
+    mod_metadata: List[Tuple[int, bool, bool, str]] = []
+    new_entries: List[dict] = []
+
     for vortex_id, mod_data in sorted_mods:
         install_path = mod_data["installationPath"]
         src = vortex_staging_dir / install_path
@@ -693,15 +903,13 @@ def write_limo_database(
         next_id += 1
         enabled = _is_mod_enabled(vortex_id, mod_state)
         mod_type = mod_data.get("type", "")
+        is_root = (mod_type == "dinput")
 
         attrs = mod_data.get("attributes", {})
-        mod_name = (attrs.get("name")
-                    or attrs.get("logicalFileName")
+        mod_name = (attrs.get("logicalFileName")
+                    or attrs.get("name")
                     or attrs.get("customFileName")
                     or vortex_id)
-
-        # Determine deployer: dinput → Root, everything else → Data
-        is_root = (mod_type == "dinput")
 
         if not dry_run:
             # Create symlink: staging_dir/<id> → vortex staging path
@@ -709,18 +917,10 @@ def write_limo_database(
             if not link_path.exists():
                 os.symlink(str(src), str(link_path))
 
-            # Build mod entry
             entry = build_limo_mod_entry(mod_id, mod_data, src)
-            installed_mods.append(entry)
+            new_entries.append(entry)
 
-            # Add to deployer loadorder (all profiles)
-            lo_entry = {"id": mod_id, "enabled": enabled}
-            if is_root:
-                for lo in root_loadorders:
-                    lo.append(lo_entry)
-            else:
-                for lo in data_loadorders:
-                    lo.append(lo_entry)
+        mod_metadata.append((mod_id, is_root, enabled, vortex_id))
 
         status = "✅" if enabled else "  "
         target = "Root" if is_root else "Data"
@@ -731,8 +931,90 @@ def write_limo_database(
         else:
             data_count += 1
 
+    # --- Build version groups from new entries ------------------------
+    mod_enabled_map = {mm[0]: mm[2] for mm in mod_metadata}
+
     if not dry_run:
+        groups = _build_version_groups(new_entries, mod_enabled_map)
+    else:
+        # Dry-run: build lightweight entries just for grouping
+        dry_entries = []
+        for mod_id, _is_root, _enabled, vid in mod_metadata:
+            attrs = vortex_mods.get(vid, {}).get("attributes", {})
+            dry_entries.append({
+                "id": mod_id,
+                "name": (attrs.get("logicalFileName")
+                         or attrs.get("name")
+                         or attrs.get("customFileName")
+                         or vid),
+                "remote_mod_id": attrs.get("modId", -1) or -1,
+                "install_time": 0,
+            })
+        groups = _build_version_groups(dry_entries, mod_enabled_map)
+
+    # IDs that are non-active group members (excluded from loadorder)
+    non_active_ids: set = set()
+    for g in groups:
+        for mid in g["members"]:
+            if mid != g["active_member"]:
+                non_active_ids.add(mid)
+
+    if groups:
+        grouped_count = sum(len(g["members"]) for g in groups)
+        log.debug(
+            "  📦 %d version group(s) covering %d mods",
+            len(groups), grouped_count,
+        )
+
+    # --- Build manual tags from Vortex categories -----------------
+    manual_tags: List[dict] = []
+    if categories:
+        manual_tags = build_limo_manual_tags(
+            vortex_mods, categories, mod_metadata,
+        )
+        if manual_tags:
+            log.debug(
+                "  🏷️  %d manual tag(s) covering %d mod assignments",
+                len(manual_tags),
+                sum(len(t["mod_ids"]) for t in manual_tags),
+            )
+
+    # Always store tags in limo_config so callers can inspect them
+    if manual_tags:
+        existing_tags = limo_config.get("manual_tags", [])
+        existing_tags.extend(manual_tags)
+        limo_config["manual_tags"] = existing_tags
+
+    if not dry_run:
+        installed_mods.extend(new_entries)
         limo_config["installed_mods"] = installed_mods
+
+        # Merge new groups with any existing ones
+        existing_groups = limo_config.get("groups", [])
+        existing_groups.extend(groups)
+        limo_config["groups"] = existing_groups
+
+        # --- Build loadorder (skip non-active group members) ----------
+        data_loadorders = [
+            deployers[data_deployer_idx]["profiles"][p].setdefault("loadorder", [])
+            for p in range(n_profiles)
+        ]
+        root_loadorders = [
+            deployers[root_deployer_idx]["profiles"][p].setdefault("loadorder", [])
+            for p in range(n_profiles)
+        ]
+
+        for mod_id, is_root, enabled, _vid in mod_metadata:
+            if mod_id in non_active_ids:
+                continue
+            lo_entry = {"id": mod_id, "enabled": enabled}
+            if is_root:
+                for lo in root_loadorders:
+                    lo.append(lo_entry)
+            else:
+                for lo in data_loadorders:
+                    lo.append(lo_entry)
+
         config_path = staging_dir / "lmm_mods.json"
         with open(config_path, "w") as f:
             json.dump(limo_config, f, indent=2)
@@ -866,6 +1148,11 @@ def main():
     print(f"\n📦 Extracting mod data for '{game_id}'...")
     mods = extract_mods(state, game_id)
     profiles = extract_profiles(state, game_id)
+    vortex_tools = extract_tools(state, game_id)
+    categories = extract_categories(state, game_id)
+    steam_app_id = _extract_steam_app_id(state, game_id)
+    if categories:
+        print(f"  Found {len(categories)} Nexus categorie(s) for game '{game_id}'")
 
     # --- Select profile ---
     active_profile = None
@@ -983,21 +1270,47 @@ def main():
     )
     print(f"\n📋 Ready to import {installable} mods into Limo")
 
+    profile_name = active_profile.get("name", "") if active_profile else ""
+
     if args.dry_run:
         print(f"\n🔍 DRY RUN — would import {installable} mods")
         total, data_n, root_n = write_limo_database(
             limo_config, staging_dir, mods, vortex_staging, mod_state,
-            data_idx, root_idx, dry_run=True,
+            data_idx, root_idx,
+            vortex_profile_name=profile_name,
+            categories=categories,
+            dry_run=True,
         )
+        limo_tools = build_limo_tools(vortex_tools, steam_app_id)
         print(f"\n  Would import: {total} mods ({data_n} Data, {root_n} Root)")
+        if limo_tools:
+            print(f"  Would add {len(limo_tools)} tool(s):")
+            for t in limo_tools:
+                print(f"    🔧 {t['name']} → {t['executable_path']}")
+        manual_tags = limo_config.get("manual_tags", [])
+        if manual_tags:
+            tag_assignments = sum(len(t["mod_ids"]) for t in manual_tags)
+            print(f"  Would add {len(manual_tags)} tag(s) ({tag_assignments} mod assignments)")
         return
 
     # --- Write Limo database ---
     print("\n📝 Writing Limo database...")
     total, data_n, root_n = write_limo_database(
         limo_config, staging_dir, mods, vortex_staging, mod_state,
-        data_idx, root_idx, dry_run=False,
+        data_idx, root_idx,
+        vortex_profile_name=profile_name,
+        categories=categories,
+        dry_run=False,
     )
+
+    # --- Write tools ---
+    limo_tools = build_limo_tools(vortex_tools, steam_app_id)
+    if limo_tools:
+        limo_config.setdefault("tools", []).extend(limo_tools)
+        config_path = staging_dir / "lmm_mods.json"
+        with open(config_path, "w") as f:
+            json.dump(limo_config, f, indent=2)
+        print(f"  🔧 Added {len(limo_tools)} tool(s)")
 
     # --- Summary ---
     print("\n" + "=" * 60)
@@ -1008,6 +1321,11 @@ def main():
     print(f"  Imported:     {total} mods")
     print(f"  Data mods:    {data_n}")
     print(f"  Root mods:    {root_n}")
+    if limo_tools:
+        print(f"  Tools:        {len(limo_tools)}")
+    manual_tags = limo_config.get("manual_tags", [])
+    if manual_tags:
+        print(f"  Tags:         {len(manual_tags)}")
     print(f"  Limo staging: {staging_dir}")
     print("\n  Next steps:")
     print("  1. Open Limo and verify mods appear correctly")

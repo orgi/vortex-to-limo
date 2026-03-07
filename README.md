@@ -81,10 +81,16 @@ uv run python main.py --auto --dump-state --debug
 
 1. Reads Vortex's LevelDB state to extract mod metadata, profiles, and enable/disable state
 2. Reads Limo's `lmm_mods.json` to find the existing app config and deployer setup
-3. For each installed Vortex mod, creates a numbered symlink in the Limo staging directory pointing to the original Vortex mod folder
-4. Assigns mods to deployers: `type="dinput"` mods go to the Root deployer, all others go to the Data deployer
-5. Writes the updated `lmm_mods.json` with all mod entries and deployer load orders
-6. After migration, open Limo and deploy to create the actual file links
+3. Renames the Limo profile to match the selected Vortex profile name
+4. For each installed Vortex mod, creates a numbered symlink in the Limo staging directory pointing to the original Vortex mod folder
+5. Uses clean mod names: prefers `logicalFileName` (clean file name without Nexus suffix) over the raw Vortex mod ID
+6. Assigns mods to deployers: `type="dinput"` mods go to the Root deployer, all others go to the Data deployer
+7. Sorts mods topologically using Vortex `before`/`after` rules (Kahn's algorithm)
+8. Groups multiple versions of the same Nexus mod (same `modId` **and** `logicalFileName`) into Limo version groups, so they appear as a single entry with a version selector. Different files from the same Nexus mod page (e.g. main file + patch + optional) are kept separate.
+9. Transfers Vortex dashboard tools (e.g. BodySlide, Pandora, SKSE64) into Limo's tools list, converting Wine paths to Linux paths and using Protontricks as the runtime
+10. Transfers Nexus mod categories as Limo manual tags — each Nexus category (e.g. "Armour", "Animation") becomes a tag with all associated mod IDs, supporting comma-separated multi-category assignments
+11. Writes the updated `lmm_mods.json` with all mod entries, deployer load orders, version groups, tools, and manual tags
+11. After migration, open Limo and deploy to create the actual file links
 
 ### Mod type mapping
 
@@ -150,5 +156,14 @@ uv run python main.py --auto --dry-run --game skyrimse
 - **`extract_mods()` / `extract_profiles()`** — Pull structured data from the Vortex state dict
 - **`_find_limo_staging_dirs()`** — Reads `~/.config/Limo.conf` to find staging directories
 - **`_read_limo_config()`** — Reads the existing `lmm_mods.json` from a Limo staging directory
-- **`build_limo_mod_entry()`** — Builds a single Limo `installed_mods` entry from Vortex mod data
-- **`write_limo_database()`** — Main orchestrator: creates symlinks, builds mod entries, assigns to deployer load orders, writes `lmm_mods.json`
+- **`build_limo_mod_entry()`** — Builds a single Limo `installed_mods` entry from Vortex mod data; prefers `logicalFileName` over Vortex `name` for clean display names
+- **`_build_version_groups()`** — Groups mods sharing the same Nexus mod ID **and** name; picks the enabled mod with the latest install time as the active member
+- **`extract_tools()`** — Extracts dashboard tools (e.g. BodySlide, SKSE64) from the Vortex state's `settings.gameMode.discovered.<gameId>.tools`
+- **`extract_categories()`** — Extracts Nexus category ID → name mapping from `persistent.categories.<gameId>`
+- **`build_limo_manual_tags()`** — Groups mods by their Nexus category and builds Limo manual-tag entries (`{"name": ..., "mod_ids": [...]}`);
+  handles int, string, and comma-separated category IDs
+- **`_wine_path_to_linux()`** — Converts Wine `Z:\`-prefixed paths to native Linux paths
+- **`_extract_steam_app_id()`** — Reads the Steam App ID from the Vortex discovered game environment
+- **`build_limo_tools()`** — Converts Vortex tool entries to Limo's tool format (using Protontricks runtime)
+- **`_topological_sort_mods()`** — Sorts mod IDs based on Vortex `before`/`after` rules using Kahn's algorithm
+- **`write_limo_database()`** — Main orchestrator: renames profiles, creates symlinks, builds mod entries, computes version groups, builds manual tags from categories, assigns to deployer load orders (excluding non-active group members), writes tools, writes `lmm_mods.json`
